@@ -2,61 +2,79 @@
 Sensor de umidade (PUBLISHER).
 Responsável: Gabriel
 
-Publica leituras simuladas em 'sensores/sala1/umidade' (QoS 1) e demonstra
-Last Will Testament (LWT): se o sensor cair sem avisar, o broker publica
-'offline' (retido) no tópico de status; ao conectar publica 'online' (retido)
-para que novos subscribers vejam o estado atual na hora que assinam.
+Publica leituras simuladas em 'sensores/<sala>/umidade' (QoS 1).
+Recursos MQTT demonstrados:
+  * Last Will Testament (LWT): se o sensor cair sem avisar, o broker publica
+    'offline' (retido) no tópico de status automaticamente.
+  * Status retido: ao conectar publica 'online' (retido) para que novos
+    subscribers saibam na hora se o sensor está ativo.
+  * Configuração por CLI/ambiente: broker, porta, sala e intervalo.
 """
 
+import argparse
 import json
+import os
 import random
 import time
 
 import paho.mqtt.client as mqtt
 
-BROKER = "localhost"
-PORTA = 1883
-TOPICO = "sensores/sala1/umidade"
-STATUS_TOPICO = f"{TOPICO}/status"
-INTERVALO_S = 3
+
+def parse_args():
+    p = argparse.ArgumentParser(description="Sensor de umidade MQTT")
+    p.add_argument("--broker", default=os.getenv("MQTT_BROKER", "localhost"))
+    p.add_argument("--porta", type=int, default=int(os.getenv("MQTT_PORTA", "1883")))
+    p.add_argument("--sala", default=os.getenv("SALA", "sala1"))
+    p.add_argument("--intervalo", type=float, default=float(os.getenv("INTERVALO_S", "3")))
+    return p.parse_args()
 
 
 def ao_conectar(client, userdata, flags, reason_code, properties):
-    print(f"[sensor-umid] Conectado ao broker {BROKER}:{PORTA} (rc={reason_code})")
+    print(f"[sensor-umid] Conectado (rc={reason_code})")
     # Anuncia presença (retido) — sobrescreve qualquer 'offline' anterior.
-    client.publish(STATUS_TOPICO, "online", qos=1, retain=True)
+    client.publish(userdata["status_topic"], "online", qos=1, retain=True)
 
 
 def main():
+    args = parse_args()
+    topico = f"sensores/{args.sala}/umidade"
+    status_topic = f"{topico}/status"
+
     client = mqtt.Client(
         mqtt.CallbackAPIVersion.VERSION2,
-        client_id="sensor-umidade-sala1",
+        client_id=f"sensor-umidade-{args.sala}",
+        userdata={"status_topic": status_topic},
     )
     client.on_connect = ao_conectar
     # Last Will: publicado pelo broker se a conexão cair sem disconnect().
-    client.will_set(STATUS_TOPICO, payload="offline", qos=1, retain=True)
-    client.connect(BROKER, PORTA, keepalive=60)
-    client.loop_start()
+    client.will_set(status_topic, payload="offline", qos=1, retain=True)
 
+    try:
+        client.connect(args.broker, args.porta, keepalive=60)
+    except OSError as e:
+        print(f"[sensor-umid] Falha ao conectar em {args.broker}:{args.porta}: {e}")
+        return
+
+    client.loop_start()
     try:
         while True:
             leitura = {
-                "sensor": "umid-sala1",
+                "sensor": f"umid-{args.sala}",
                 "valor": round(random.uniform(40.0, 90.0), 1),
                 "unidade": "%",
                 "timestamp": time.strftime("%H:%M:%S"),
             }
             payload = json.dumps(leitura)
             # QoS 1 = o broker confirma o recebimento (PUBACK)
-            info = client.publish(TOPICO, payload, qos=1)
+            info = client.publish(topico, payload, qos=1)
             info.wait_for_publish()
-            print(f"[sensor-umid] Publicado em '{TOPICO}': {payload}")
-            time.sleep(INTERVALO_S)
+            print(f"[sensor-umid] Publicado em '{topico}': {payload}")
+            time.sleep(args.intervalo)
     except KeyboardInterrupt:
         print("\n[sensor-umid] Encerrando...")
     finally:
         # Saída limpa: anuncia 'offline' antes de desconectar.
-        client.publish(STATUS_TOPICO, "offline", qos=1, retain=True).wait_for_publish()
+        client.publish(status_topic, "offline", qos=1, retain=True).wait_for_publish()
         client.loop_stop()
         client.disconnect()
 
